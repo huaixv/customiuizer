@@ -23,6 +23,8 @@ import android.app.WallpaperManager;
 import android.appwidget.AppWidgetProviderInfo;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -351,7 +353,7 @@ public class System {
     }
 
     private static boolean isTrusted(Context mContext, ClassLoader classLoader) {
-        return isTrustedWiFi(mContext) || isTrustedBt(classLoader);
+        return isTrustedWiFi(mContext) || isTrustedBt(mContext, classLoader);
     }
 
     private static boolean isTrustedWiFi(Context mContext) {
@@ -363,20 +365,28 @@ public class System {
     }
 
     @SuppressLint("MissingPermission")
-    private static boolean isTrustedBt(ClassLoader classLoader) {
+    private static boolean isTrustedBt(Context context, ClassLoader classLoader) {
         try {
             BluetoothAdapter mBluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
             if (!mBluetoothAdapter.isEnabled()) return false;
             Set<String> trustedDevices = MainModule.mPrefs.getStringSet("system_noscreenlock_bt");
+            BluetoothManager bluetoothManager = (BluetoothManager)context.getSystemService(Context.BLUETOOTH_SERVICE);
             Object mController = XposedHelpers.callStaticMethod(findClass("com.android.systemui.Dependency", classLoader), "get", findClass("com.android.systemui.statusbar.policy.BluetoothController", classLoader));
             Collection<?> cachedDevices = (Collection<?>)XposedHelpers.callMethod(mController, "getDevices");
             if (cachedDevices != null)
                 for (Object device: cachedDevices) {
                     BluetoothDevice mDevice = (BluetoothDevice)XposedHelpers.getObjectField(device, "mDevice");
                     if (mDevice == null) continue;
-                    if (mDevice.getBondState() == BluetoothDevice.BOND_BONDED &&
-                            (boolean)XposedHelpers.callMethod(device, "isConnected") &&
-                            Helpers.containsStringPair(trustedDevices, mDevice.getAddress())) return true;
+                    if (mDevice.getBondState() != BluetoothDevice.BOND_BONDED) continue;
+                    if (!Helpers.containsStringPair(trustedDevices, mDevice.getAddress())) continue;
+
+                    boolean profileConnected = (boolean)XposedHelpers.callMethod(device, "isConnected");
+                    if (profileConnected) return true;
+
+                    // BLE devices can have an active GATT link without a connected system profile.
+                    boolean gattConnected = bluetoothManager != null &&
+                            bluetoothManager.getConnectionState(mDevice, BluetoothProfile.GATT) == BluetoothProfile.STATE_CONNECTED;
+                    if (gattConnected) return true;
                 }
         } catch (Throwable t) {
             XposedBridge.log(t);
@@ -487,7 +497,7 @@ public class System {
                                 if (netInfo.getState() != NetworkInfo.State.CONNECTED && netInfo.getState() != NetworkInfo.State.DISCONNECTED) return;
                                 if (netInfo.isConnected()) isTrusted = isTrustedWiFi(mContext);
                             } else if (action.equals(ACTION_PREFIX + "UnlockBTConnection")) {
-                                isTrusted = isTrustedBt(lpparam.classLoader);
+                                isTrusted = isTrustedBt(mContext, lpparam.classLoader);
                             }
 
                         XposedHelpers.setAdditionalStaticField(param.thisObject, "isScreenLockDisabled", isTrusted);
